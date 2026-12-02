@@ -12,6 +12,7 @@ import {
     getDraft,
     getMessages,
     getUsageToday,
+    getUserProfile,
     listAsyncTtsTasks,
     listToolInputHistory,
     listVideoTasks,
@@ -37,6 +38,7 @@ import {
     resetStateForTesting,
     resolveSessionId,
     sanitizeAssistantMediaMarkup,
+    setupSignalHandlers,
     shutdown,
     validateSessionId
 } from "../../src/server.ts";
@@ -3932,6 +3934,49 @@ describe("Node HTTP adapter and server lifecycle", () => {
 
         resetStateForTesting();
     });
+
+    it("SIGINT triggers graceful shutdown and exits cleanly", async () => {
+        resetStateForTesting();
+        initDatabase(join(import.meta.dirname ?? ".", "test-data", "test.db"));
+        const { startServer, getDb } = await import("../../src/server.ts");
+        const srv = startServer(0);
+        await new Promise<void>((resolve) => srv.on("listening", resolve));
+        assert.ok(getDb(), "db should be initialized");
+
+        const prevExit = process.exit;
+        const exits: number[] = [];
+        process.exit = ((code?: string | number | null) => {
+            exits.push(Number(code ?? 0));
+            return undefined as never;
+        }) as typeof process.exit;
+
+        const sigintBefore = process.listeners("SIGINT").length;
+        const sigtermBefore = process.listeners("SIGTERM").length;
+        try {
+            setupSignalHandlers();
+            const sigintHandler = process.listeners("SIGINT")[sigintBefore] as () => Promise<void>;
+            const sigtermHandler = process.listeners("SIGTERM")[sigtermBefore] as () => Promise<
+                void
+            >;
+            assert.ok(sigintHandler, "SIGINT handler must be registered");
+            assert.ok(sigtermHandler, "SIGTERM handler must be registered");
+
+            await sigintHandler();
+
+            assert.deepEqual(exits, [0], "handler must exit with code 0");
+            assert.equal(getDb(), null, "db must be closed by the shutdown path");
+        } finally {
+            process.exit = prevExit;
+            for (const listener of process.listeners("SIGINT").slice(sigintBefore)) {
+                process.off("SIGINT", listener);
+            }
+            for (const listener of process.listeners("SIGTERM").slice(sigtermBefore)) {
+                process.off("SIGTERM", listener);
+            }
+            await new Promise<void>((resolve) => srv.close(() => resolve()));
+            resetStateForTesting();
+        }
+    });
 });
 
 // -- Coverage: steer endpoint edge cases -------------------------------
@@ -4482,6 +4527,70 @@ describe("Session, draft, and create-history APIs", () => {
                 ((await resp.json()) as { error: string; }).error,
                 /Couldn't generate the image/
             );
+            assert.equal(getUsageToday(database).image ?? 0, before);
+        } finally {
+            globalThis.fetch = prevFetch;
+            if (prevKey) process.env.MINIMAX_API_KEY = prevKey;
+            else delete process.env.MINIMAX_API_KEY;
+        }
+    });
+
+    it("does not persist the profile when the image quota is exhausted", async () => {
+        const prevKey = process.env.MINIMAX_API_KEY;
+        const database = requireDb();
+        const sessionId = "profile-avatar-quota-no-save-session";
+        createSession(database, sessionId, "Avatar Quota No Save");
+        setActiveSessionId(database, sessionId);
+        process.env.MINIMAX_API_KEY = "test-key";
+        database.prepare("DELETE FROM daily_usage WHERE feature = 'image'").run();
+        saveUserProfile(database, { username: "BeforeKid", interests: "Minecraft" });
+        for (let i = 0; i < 100; i++) trackUsage(database, "image");
+        try {
+            const resp = await handleRequest(
+                new Request("http://localhost/api/profile/avatar/generate", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-Session-Id": sessionId },
+                    body: JSON.stringify({ username: "AfterKid", interests: "Roblox" })
+                })
+            );
+            assert.equal(resp.status, 429);
+            const profile = getUserProfile(database);
+            assert.equal(profile.username, "BeforeKid");
+            assert.equal(profile.interests, "Minecraft");
+        } finally {
+            if (prevKey) process.env.MINIMAX_API_KEY = prevKey;
+            else delete process.env.MINIMAX_API_KEY;
+        }
+    });
+
+    it("does not persist the profile when avatar generation fails", async () => {
+        const prevFetch = globalThis.fetch;
+        const prevKey = process.env.MINIMAX_API_KEY;
+        const database = requireDb();
+        const sessionId = "profile-avatar-failure-no-save-session";
+        createSession(database, sessionId, "Avatar Failure No Save");
+        setActiveSessionId(database, sessionId);
+        process.env.MINIMAX_API_KEY = "test-key";
+        database.prepare("DELETE FROM daily_usage WHERE feature = 'image'").run();
+        saveUserProfile(database, { username: "BeforeKid", interests: "Minecraft" });
+        globalThis.fetch = async () =>
+            new Response(
+                JSON.stringify({ base_resp: { status_code: 1004, status_msg: "login fail" } }),
+                { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+        try {
+            const before = getUsageToday(database).image ?? 0;
+            const resp = await handleRequest(
+                new Request("http://localhost/api/profile/avatar/generate", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-Session-Id": sessionId },
+                    body: JSON.stringify({ username: "AfterKid", interests: "Roblox" })
+                })
+            );
+            assert.equal(resp.status, 502);
+            const profile = getUserProfile(database);
+            assert.equal(profile.username, "BeforeKid");
+            assert.equal(profile.interests, "Minecraft");
             assert.equal(getUsageToday(database).image ?? 0, before);
         } finally {
             globalThis.fetch = prevFetch;

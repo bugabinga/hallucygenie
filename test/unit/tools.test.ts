@@ -1942,6 +1942,57 @@ describe("webSearch HTTP request structure", () => {
         assert.equal(result.type, "error");
         assert.ok(result.content.includes("DNS lookup failed"));
     });
+
+    it("keeps search results when a YouTube oEmbed fetch throws", async () => {
+        globalThis.fetch = async (url: string | URL | Request) => {
+            const urlStr = url.toString();
+            if (urlStr.includes("/v1/coding_plan/search")) {
+                return jsonResponse({
+                    organic: [
+                        {
+                            title: "Minecraft Lava Challenge",
+                            link: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                            snippet: "Video result"
+                        }
+                    ]
+                });
+            }
+            if (urlStr.includes("youtube.com/oembed")) {
+                throw new Error("getaddrinfo ENOTFOUND www.youtube.com");
+            }
+            throw new Error(`unexpected fetch ${urlStr}`);
+        };
+
+        const result = await webSearch("minecraft challenge", API_KEY);
+
+        assert.equal(result.type, "text", "search must not fail because of metadata enrichment");
+        assert.ok(result.content.includes("Minecraft Lava Challenge"));
+        assert.doesNotMatch(result.content, /Search failed/);
+    });
+
+    it("keeps search results when a YouTube oEmbed fetch is aborted", async () => {
+        globalThis.fetch = async (url: string | URL | Request) => {
+            const urlStr = url.toString();
+            if (urlStr.includes("/v1/coding_plan/search")) {
+                return jsonResponse({
+                    organic: [
+                        {
+                            title: "Short Video",
+                            link: "https://youtube.com/shorts/dQw4w9WgXcQ",
+                            snippet: "short"
+                        }
+                    ]
+                });
+            }
+            throw new DOMException("The operation was aborted.", "AbortError");
+        };
+
+        const result = await webSearch("videos", API_KEY);
+
+        assert.equal(result.type, "text");
+        assert.ok(result.content.includes("Short Video"));
+        assert.doesNotMatch(result.content, /Search failed/);
+    });
 });
 
 // ── analyzeImage HTTP structure ─────────────────────────────────────
@@ -2145,6 +2196,66 @@ describe("analyzeImage HTTP request structure", () => {
         assert.equal(result.type, "text");
         assert.equal(result.content, "No description returned.");
     });
+
+    it("rejects an image whose declared Content-Length exceeds the cap", async () => {
+        globalThis.fetch = async (url: string | URL | Request) => {
+            if (!url.toString().includes("/v1/coding_plan/vlm")) {
+                return new Response(new Uint8Array([1, 2, 3]), {
+                    headers: {
+                        "Content-Type": "image/png",
+                        "Content-Length": String(21 * 1024 * 1024)
+                    }
+                });
+            }
+            return jsonResponse({ content: "never reached" });
+        };
+
+        const result = await analyzeImage("https://example.com/huge.png", API_KEY);
+        assert.equal(result.type, "error");
+        assert.ok(result.content.includes("image too large"));
+    });
+
+    it(
+        "aborts an oversized image download instead of buffering it",
+        { timeout: 20000 },
+        async () => {
+            const chunk = new Uint8Array(1024 * 1024);
+            const totalChunks = 64;
+            let pulled = 0;
+            let cancelled = false;
+            const body = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                    if (pulled >= totalChunks * chunk.byteLength) {
+                        controller.close();
+                        return;
+                    }
+                    pulled += chunk.byteLength;
+                    controller.enqueue(chunk);
+                },
+                cancel() {
+                    cancelled = true;
+                }
+            });
+
+            globalThis.fetch = async (url: string | URL | Request) => {
+                if (!url.toString().includes("/v1/coding_plan/vlm")) {
+                    // No Content-Length: the size can only be known while streaming.
+                    return new Response(body, { headers: { "Content-Type": "image/png" } });
+                }
+                return jsonResponse({ content: "never reached" });
+            };
+
+            const result = await analyzeImage("https://example.com/stream-huge.png", API_KEY);
+
+            assert.equal(result.type, "error");
+            assert.ok(result.content.includes("image too large"));
+            assert.equal(cancelled, true, "the oversized body must be cancelled");
+            assert.ok(
+                pulled <= 24 * 1024 * 1024,
+                `download must stop at the cap, pulled ${pulled} bytes`
+            );
+        }
+    );
 });
 
 // ── Schema content validation ───────────────────────────────────────

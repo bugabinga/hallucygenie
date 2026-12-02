@@ -353,19 +353,78 @@ export function stripModelControlPlaceholders(text: string): string {
         .join("\n");
 }
 
-function isInternalMediaToolBoilerplatePrefix(line: string): boolean {
+function isInternalMediaToolBoilerplateLine(line: string): boolean {
     return /^Generated (?:(?:\d+ )?images?|audio|video) with [A-Za-z0-9_]+\.?(?:$| The UI(?: displays?)?.*)/
         .test(line.trim());
 }
 
+/**
+ * A line that is still being streamed may become media boilerplate once the
+ * rest of it arrives. Such lines are held back until the line is complete.
+ */
+function couldBeInternalMediaToolBoilerplate(line: string): boolean {
+    return /^Generated\b/.test(line.trim());
+}
+
+/**
+ * Remove internal media boilerplate lines.
+ * A removed line takes its own line terminator with it; the newline that
+ * ended the previous line is kept so the visible text stays byte-identical
+ * to what was streamed.
+ */
 function stripInternalMediaToolBoilerplate(text: string): string {
-    return text
-        .split("\n")
-        .filter((line) => {
-            const trimmed = line.trim();
-            return !isInternalMediaToolBoilerplatePrefix(trimmed);
-        })
-        .join("\n");
+    const kept: string[] = [];
+    let start = 0;
+    while (start <= text.length) {
+        const newlineIndex = text.indexOf("\n", start);
+        const hasNewline = newlineIndex !== -1;
+        const lineEnd = hasNewline ? newlineIndex : text.length;
+        const line = text.slice(start, lineEnd);
+        if (!isInternalMediaToolBoilerplateLine(line)) {
+            kept.push(hasNewline ? `${line}\n` : line);
+        }
+        if (!hasNewline) break;
+        start = lineEnd + 1;
+    }
+    return kept.join("");
+}
+
+/**
+ * Visible text for streaming.
+ * Only complete lines are shown; a trailing partial line that could still
+ * turn into media boilerplate is held back until the newline arrives.
+ */
+export function visibleTextForStreaming(text: string): string {
+    const partialStart = text.lastIndexOf("\n") + 1;
+    const partial = text.slice(partialStart);
+    if (partial && couldBeInternalMediaToolBoilerplate(partial)) {
+        return stripInternalMediaToolBoilerplate(text.slice(0, partialStart));
+    }
+    return stripInternalMediaToolBoilerplate(text);
+}
+
+/**
+ * Next client-visible chunk.
+ * The visible text is append-only; if it ever shrinks (a line stripped after
+ * it was already shown) the offset is rebased on the common prefix so no
+ * later token is dropped.
+ */
+export function computeStreamDelta(
+    visibleText: string,
+    emittedText: string
+): { delta: string; emitted: string; } {
+    if (visibleText.startsWith(emittedText)) {
+        return { delta: visibleText.slice(emittedText.length), emitted: visibleText };
+    }
+    let common = 0;
+    while (
+        common < visibleText.length
+        && common < emittedText.length
+        && visibleText[common] === emittedText[common]
+    ) {
+        common++;
+    }
+    return { delta: visibleText.slice(common), emitted: visibleText };
 }
 
 export function compactToolResultForModel(toolName: string, result: ToolResult): string {
@@ -683,11 +742,11 @@ export async function runAgentLoop(
                             );
                             if (text) {
                                 textContent += text;
-                                const visibleText = stripInternalMediaToolBoilerplate(textContent);
-                                const deltaText = visibleText.slice(emittedTextContent.length);
-                                if (deltaText) {
-                                    emittedTextContent = visibleText;
-                                    await onEvent({ type: "text", content: deltaText });
+                                const visibleText = visibleTextForStreaming(textContent);
+                                const stream = computeStreamDelta(visibleText, emittedTextContent);
+                                if (stream.delta) {
+                                    emittedTextContent = stream.emitted;
+                                    await onEvent({ type: "text", content: stream.delta });
                                 }
                             }
                         } else if (deltaType === "input_json_delta") {
@@ -723,6 +782,15 @@ export async function runAgentLoop(
             throw error;
         } finally {
             reader.releaseLock();
+        }
+
+        // Flush text that was held back (e.g. a trailing partial line) so the
+        // client sees exactly the text that is persisted.
+        const finalVisible = stripInternalMediaToolBoilerplate(textContent);
+        const finalStream = computeStreamDelta(finalVisible, emittedTextContent);
+        if (finalStream.delta) {
+            emittedTextContent = finalStream.emitted;
+            await onEvent({ type: "text", content: finalStream.delta });
         }
 
         // Handle finish: if tool_use, execute tools and loop

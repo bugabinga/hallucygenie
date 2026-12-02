@@ -203,21 +203,21 @@ export function nextReqId(): string {
 
 // ── Flush on exit (don't lose logs) ────────────────────────────────
 
+/**
+ * Flush buffered dev-log lines to disk. Safe to call more than once.
+ * Signal handling belongs to the app lifecycle (see server.ts), not here:
+ * this module must never exit the process on its own.
+ */
+export function flushLogs(): void {
+    if (flushTimer) {
+        clearInterval(flushTimer);
+        flushTimer = null;
+    }
+    ringFlush(DEV_LOG_PATH);
+}
+
 if (typeof process !== "undefined") {
-    const doFlush = () => {
-        if (flushTimer) {
-            clearInterval(flushTimer);
-            flushTimer = null;
-        }
-        ringFlush(DEV_LOG_PATH);
-    };
-    process.on("exit", doFlush);
-    process.on("SIGINT", () => {
-        doFlush();
-        process.exit(0);
-    });
-    process.on("SIGTERM", () => {
-        doFlush();
-        process.exit(0);
+    process.on("exit", () => {
+        flushLogs();
     });
 }

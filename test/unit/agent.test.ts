@@ -7,6 +7,7 @@ import {
     buildContext,
     buildSystemPrompt,
     compactToolResultForModel,
+    computeStreamDelta,
     createSteerQueue,
     DEFAULT_MAX_CONTEXT_TOKENS,
     drainSteer,
@@ -22,7 +23,8 @@ import {
     safeToolResultForUser,
     stripModelControlPlaceholders,
     SYSTEM_PROMPT,
-    toAnthropicPayload
+    toAnthropicPayload,
+    visibleTextForStreaming
 } from "../../src/agent.ts";
 import type { AgentEvent, OnBeforeTool } from "../../src/agent.ts";
 import type { ChatMessage } from "../../src/server.ts";
@@ -3680,4 +3682,142 @@ describe("SSE parser error paths", () => {
             assert.equal(modelCalls, 2);
         });
     }
+});
+
+// ── Streaming text deltas ────────────────────────────────────────────
+
+describe("Streaming text deltas", () => {
+    beforeEach(() => {
+        originalFetch = globalThis.fetch;
+    });
+
+    afterEach(() => {
+        globalThis.fetch = originalFetch;
+    });
+
+    it("never streams a partial media boilerplate line and keeps every later token", async () => {
+        mockAnthropic([
+            anthropicResponse(
+                textResponse([
+                    "Here is your song.\n",
+                    "Generated audi",
+                    "o with generate_music.\n",
+                    "Enjoy!"
+                ])
+            )
+        ]);
+
+        const { events, onEvent } = collectEvents();
+        const messages = await runAgentLoop(
+            [{ role: "user", content: "make a song" }],
+            "test-key",
+            onEvent
+        );
+
+        const streamed = events
+            .filter((event) => event.type === "text")
+            .map((event) => event.content)
+            .join("");
+
+        assert.equal(streamed, "Here is your song.\nEnjoy!");
+        assert.doesNotMatch(streamed, /Generated/);
+
+        const assistant = [...messages].reverse().find((message) => message.role === "assistant");
+        assert.equal(
+            assistant?.content,
+            streamed,
+            "persisted message must match the streamed text"
+        );
+    });
+
+    it("strips a complete media boilerplate line from the visible text", async () => {
+        mockAnthropic([
+            anthropicResponse(
+                textResponse([
+                    "Here is your song.\n",
+                    "Generated audio with generate_music. The UI displays it in a tool card.\n",
+                    "Enjoy!"
+                ])
+            )
+        ]);
+
+        const { events, onEvent } = collectEvents();
+        const messages = await runAgentLoop(
+            [{ role: "user", content: "make a song" }],
+            "test-key",
+            onEvent
+        );
+
+        const streamed = events
+            .filter((event) => event.type === "text")
+            .map((event) => event.content)
+            .join("");
+
+        assert.equal(streamed, "Here is your song.\nEnjoy!");
+        const assistant = [...messages].reverse().find((message) => message.role === "assistant");
+        assert.equal(assistant?.content, streamed);
+    });
+
+    it("streams a trailing partial line once the stream ends", async () => {
+        mockAnthropic([anthropicResponse(textResponse(["All done"]))]);
+
+        const { events, onEvent } = collectEvents();
+        const messages = await runAgentLoop(
+            [{ role: "user", content: "hello" }],
+            "test-key",
+            onEvent
+        );
+
+        const streamed = events
+            .filter((event) => event.type === "text")
+            .map((event) => event.content)
+            .join("");
+        assert.equal(streamed, "All done");
+        const assistant = [...messages].reverse().find((message) => message.role === "assistant");
+        assert.equal(assistant?.content, "All done");
+    });
+});
+
+describe("visibleTextForStreaming", () => {
+    it("holds back a partial line that could become media boilerplate", () => {
+        assert.equal(visibleTextForStreaming("Hi\nGenerated audi"), "Hi\n");
+        assert.equal(visibleTextForStreaming("Generated"), "");
+    });
+
+    it("keeps ordinary partial text", () => {
+        assert.equal(visibleTextForStreaming("Hi there"), "Hi there");
+        assert.equal(visibleTextForStreaming("Hi\nthere"), "Hi\nthere");
+    });
+
+    it("drops complete media boilerplate lines", () => {
+        assert.equal(
+            visibleTextForStreaming("Hi\nGenerated audio with generate_music.\nthere"),
+            "Hi\nthere"
+        );
+    });
+});
+
+describe("computeStreamDelta", () => {
+    it("returns the new suffix for an append-only visible text", () => {
+        assert.deepEqual(computeStreamDelta("Hello", "Hel"), {
+            delta: "lo",
+            emitted: "Hello"
+        });
+    });
+
+    it("keeps streaming after the visible text shrank", () => {
+        let emitted = "";
+        let out = "";
+        const step = (visible: string) => {
+            const { delta, emitted: next } = computeStreamDelta(visible, emitted);
+            emitted = next;
+            out += delta;
+        };
+
+        step("Hello world");
+        step("Hello");
+        step("Hello there");
+
+        assert.equal(out, "Hello world there");
+    });
 });

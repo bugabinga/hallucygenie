@@ -56,6 +56,7 @@ import {
     listAsyncTtsTasks,
     listSessions,
     listToolInputHistory,
+    normalizeUserProfile,
     QUOTAS,
     recordToolInputHistory,
     releaseQuota,
@@ -74,7 +75,7 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { createLogger, nextReqId } from "./log.ts";
+import { createLogger, flushLogs, nextReqId } from "./log.ts";
 
 const log = createLogger({ service: "hallucygenie" });
 
@@ -1533,13 +1534,18 @@ async function handleReferenceImageUpload(req: Request, database: Database): Pro
 async function handleProfileAvatarGenerate(req: Request, database: Database): Promise<Response> {
     const apiKey = process.env.MINIMAX_API_KEY;
     if (!apiKey) return jsonResponse({ error: "MINIMAX_API_KEY not configured" }, 503);
+    // Quota is reserved before any state changes; released again on failure.
+    let quotaHeld = false;
     try {
         const sessionId = resolveSessionId(req, database);
-        const profileInput = await req.json();
-        const profile = saveUserProfile(database, profileInput);
+        const profileInput = parseJsonObject(await req.json(), "profile");
+        // Validate without persisting: the profile is only stored once the
+        // avatar exists, so a rejected request leaves the profile untouched.
+        const profile = normalizeUserProfile(profileInput);
         if (consumeQuota(database, "image") === null) {
             return jsonResponse({ error: "Daily image quota is used up." }, 429);
         }
+        quotaHeld = true;
         const args = { prompt: profileAvatarPrompt(profile), aspect_ratio: "1:1" };
         const result = safeToolResultForUser(
             "generate_image",
@@ -1547,15 +1553,17 @@ async function handleProfileAvatarGenerate(req: Request, database: Database): Pr
         );
         const saved = await saveAssetFile(result, sessionId, "generate_image", args.prompt, args);
         if (saved.type === "error") {
-            releaseQuota(database, "image");
             return jsonResponse({ error: saved.content }, 502);
         }
         const assetId = assetIdFromToolResult(saved);
         if (!assetId) throw new Error("avatar asset save failed");
-        const savedProfile = saveProfileAvatar(database, profile, assetId);
+        const savedProfile = saveProfileAvatar(database, profileInput, assetId);
+        quotaHeld = false;
         return jsonResponse({ profile: savedProfile, assetUrl: saved.content });
     } catch (err) {
         return jsonResponse({ error: errorMessage(err) }, 400);
+    } finally {
+        if (quotaHeld) releaseQuota(database, "image");
     }
 }
 
@@ -2506,12 +2514,13 @@ export function resetStateForTesting(): void {
 }
 
 // Graceful shutdown signal handlers
-function setupSignalHandlers(): void {
+export function setupSignalHandlers(): void {
     const signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT"];
     for (const sig of signals) {
         process.on(sig, async () => {
             log.info("shutting down", { signal: sig });
             await shutdown();
+            flushLogs();
             process.exit(0);
         });
     }
