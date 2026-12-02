@@ -118,25 +118,35 @@ describe("logger", () => {
         assert.equal(logged.answer, 42);
     });
 
-    it("signal handlers flush and exit cleanly", async () => {
+    it("does not install process signal handlers", async () => {
+        const sigintBefore = process.listeners("SIGINT").length;
+        const sigtermBefore = process.listeners("SIGTERM").length;
+
+        await freshLogModule();
+
+        assert.equal(
+            process.listeners("SIGINT").length,
+            sigintBefore,
+            "the logger must not own SIGINT"
+        );
+        assert.equal(
+            process.listeners("SIGTERM").length,
+            sigtermBefore,
+            "the logger must not own SIGTERM"
+        );
+    });
+
+    it("flushes buffered lines on demand", async () => {
+        rmSync("logs", { recursive: true, force: true });
         process.env.NODE_ENV = "test";
         process.env.LOG_LEVEL = "debug";
         process.stderr.write = (() => true) as typeof process.stderr.write;
-        const exits: number[] = [];
-        process.exit = ((code?: string | number | null) => {
-            exits.push(Number(code ?? 0));
-            return undefined as never;
-        }) as typeof process.exit;
 
-        const sigintBefore = process.listeners("SIGINT").length;
-        const sigtermBefore = process.listeners("SIGTERM").length;
-        const { createLogger } = await freshLogModule();
+        const { createLogger, flushLogs } = await freshLogModule();
         createLogger().error("flush me");
 
-        (process.listeners("SIGINT")[sigintBefore] as () => void)();
-        (process.listeners("SIGTERM")[sigtermBefore] as () => void)();
+        flushLogs();
 
-        assert.deepEqual(exits, [0, 0]);
         assert.match(readFileSync("logs/dev.log", "utf8"), /"msg":"flush me"/);
     });
 });

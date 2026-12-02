@@ -1181,10 +1181,16 @@ export async function webSearch(query: string, apiKey: string): Promise<ToolResu
         const data = (await resp.json()) as SearchResponse;
         const results = normalizeSearchResults(data).slice(0, 5);
         const metadata = (
-            await Promise.all(
+            await Promise.allSettled(
                 youtubeUrls(query, results).map((url) => fetchYouTubeMetadata(url))
             )
-        ).filter((item): item is YouTubeMetadata => item !== null);
+        )
+            .filter(
+                (outcome): outcome is PromiseFulfilledResult<YouTubeMetadata> =>
+                    outcome.status === "fulfilled"
+            )
+            .map((outcome) => outcome.value)
+            .filter((item): item is YouTubeMetadata => item !== null);
         const lines = results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.link}\n   ${r.snippet}`);
         if (metadata.length > 0) lines.push(formatYouTubeMetadata(metadata));
         if (lines.length === 0) {
@@ -1199,6 +1205,44 @@ export async function webSearch(query: string, apiKey: string): Promise<ToolResu
 // ── Image Analysis (Vision) ───────────────────────────────────────
 
 const MAX_ANALYZE_IMAGE_BYTES = 20 * 1024 * 1024;
+
+/**
+ * Read a response body with a hard byte cap.
+ * The body is streamed so an oversized (or endless) response is aborted as
+ * soon as the limit is exceeded instead of being buffered in memory.
+ */
+async function readBytesCapped(
+    resp: Response,
+    maxBytes: number,
+    label: string
+): Promise<Uint8Array> {
+    if (!resp.body) {
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        if (buf.byteLength > maxBytes) throw new Error(`${label} too large`);
+        return buf;
+    }
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+            await reader.cancel();
+            throw new Error(`${label} too large`);
+        }
+        chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return out;
+}
 
 function vlmMime(contentType: string): "jpeg" | "png" | "webp" | "gif" {
     const mime = contentType.split(";")[0]?.trim().toLowerCase();
@@ -1219,8 +1263,7 @@ async function imageUrlToDataUrl(imageUrl: string): Promise<string> {
     const mime = vlmMime(resp.headers.get("Content-Type") ?? "");
     const contentLength = Number(resp.headers.get("Content-Length") ?? "0");
     if (contentLength > MAX_ANALYZE_IMAGE_BYTES) throw new Error("image too large");
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    if (bytes.byteLength > MAX_ANALYZE_IMAGE_BYTES) throw new Error("image too large");
+    const bytes = await readBytesCapped(resp, MAX_ANALYZE_IMAGE_BYTES, "image");
     return `data:image/${mime};base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
