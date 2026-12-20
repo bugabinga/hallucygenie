@@ -118,7 +118,7 @@ describe("logger", () => {
         assert.equal(logged.answer, 42);
     });
 
-    it("signal handlers flush and exit cleanly", async () => {
+    it("leaves signal handling to the server and flushes on demand", async () => {
         process.env.NODE_ENV = "test";
         process.env.LOG_LEVEL = "debug";
         process.stderr.write = (() => true) as typeof process.stderr.write;
@@ -130,13 +130,15 @@ describe("logger", () => {
 
         const sigintBefore = process.listeners("SIGINT").length;
         const sigtermBefore = process.listeners("SIGTERM").length;
-        const { createLogger } = await freshLogModule();
+        const { createLogger, flushLogs } = await freshLogModule();
         createLogger().error("flush me");
 
-        (process.listeners("SIGINT")[sigintBefore] as () => void)();
-        (process.listeners("SIGTERM")[sigtermBefore] as () => void)();
+        // The logger must never exit the process: the server owns graceful shutdown.
+        assert.equal(process.listeners("SIGINT").length, sigintBefore);
+        assert.equal(process.listeners("SIGTERM").length, sigtermBefore);
 
-        assert.deepEqual(exits, [0, 0]);
+        flushLogs();
         assert.match(readFileSync("logs/dev.log", "utf8"), /"msg":"flush me"/);
+        assert.deepEqual(exits, []);
     });
 });

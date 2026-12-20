@@ -22,7 +22,9 @@ import {
     safeToolResultForUser,
     stripModelControlPlaceholders,
     SYSTEM_PROMPT,
-    toAnthropicPayload
+    toAnthropicPayload,
+    visibleReplyText,
+    visibleTextDelta
 } from "../../src/agent.ts";
 import type { AgentEvent, OnBeforeTool } from "../../src/agent.ts";
 import type { ChatMessage } from "../../src/server.ts";
@@ -241,6 +243,26 @@ function anthropicResponse(eventChunks: string[]): Response {
     });
 }
 
+// Helper: one text block streamed as several deltas
+function streamedTextResponse(chunks: string[]): string[] {
+    const events: string[] = [messageStart()];
+    events.push(contentBlockStart(0, "text"));
+    for (const chunk of chunks) {
+        events.push(contentBlockDelta(0, "text_delta", chunk));
+    }
+    events.push(contentBlockStop(0));
+    events.push(messageDelta("end_turn"));
+    events.push(messageStop());
+    return events;
+}
+
+function streamedText(events: AgentEvent[]): string {
+    return events
+        .filter((e) => e.type === "text")
+        .map((e) => e.content ?? "")
+        .join("");
+}
+
 function collectEvents(): { events: AgentEvent[]; onEvent: (e: AgentEvent) => void; } {
     const events: AgentEvent[] = [];
     return {
@@ -269,6 +291,53 @@ describe("parseToolArguments", () => {
         const result = parseToolArguments("{\"prompt\": \"a cat\", \"size\": 1024}");
         assert.equal(result.prompt, "a cat");
         assert.equal(result.size, 1024);
+    });
+
+    it("returns empty object for non-object JSON", () => {
+        assert.deepEqual(parseToolArguments("5"), {});
+        assert.deepEqual(parseToolArguments("\"x\""), {});
+        assert.deepEqual(parseToolArguments("null"), {});
+        assert.deepEqual(parseToolArguments("[1,2]"), {});
+    });
+});
+
+// ── Visible reply text ────────────────────────────────────────────────
+
+describe("visibleReplyText", () => {
+    it("keeps ordinary text", () => {
+        assert.equal(visibleReplyText("Hello world"), "Hello world");
+    });
+
+    it("removes internal media boilerplate lines", () => {
+        assert.equal(
+            visibleReplyText("Generated 2 images with generate_image.\nPlan."),
+            "Plan."
+        );
+    });
+
+    it("withholds a boilerplate line that is still streaming", () => {
+        assert.equal(visibleReplyText("Generated 2 imag"), "");
+        assert.equal(visibleReplyText("Generated "), "");
+    });
+
+    it("removes control placeholders from the whole answer", () => {
+        assert.equal(visibleReplyText("Hello\n<end_turn>\nWorld"), "Hello\nWorld");
+    });
+
+    it("withholds a control placeholder that is still streaming", () => {
+        assert.equal(visibleReplyText("Hello\n<end_"), "Hello\n");
+    });
+});
+
+describe("visibleTextDelta", () => {
+    it("returns the new suffix when the visible text grew", () => {
+        assert.equal(visibleTextDelta("Hello", "Hello world"), " world");
+        assert.equal(visibleTextDelta("Hello", "Hello"), "");
+    });
+
+    it("returns the remainder when a line was stripped after partial emission", () => {
+        assert.equal(visibleTextDelta("Generated 2 imag", "Plan."), "Plan.");
+        assert.equal(visibleTextDelta("Hello\nGenerated 2 imag", "Hello\nPlan."), "Plan.");
     });
 });
 
@@ -533,6 +602,80 @@ describe("runAgentLoop", () => {
         );
         assert.equal(
             messages.some((m) => m.role === "assistant" && m.content.includes("Do not embed")),
+            false
+        );
+    });
+
+    it("keeps streaming the reply when a media boilerplate line completes mid-stream", async () => {
+        globalThis.fetch = async () =>
+            anthropicResponse(
+                streamedTextResponse([
+                    "Generated 2 imag",
+                    "es with generate_image.\n",
+                    "Here is the plan."
+                ])
+            );
+
+        const { events, onEvent } = collectEvents();
+        const messages = await runAgentLoop(
+            [{ role: "user", content: "draw" }],
+            "test-key",
+            onEvent
+        );
+
+        const streamed = streamedText(events);
+        assert.equal(streamed, "Here is the plan.");
+        assert.equal(streamed.includes("Generated 2 imag"), false);
+        const assistant = messages.find((m) => m.role === "assistant");
+        assert.equal(assistant?.content, "Here is the plan.");
+    });
+
+    it("never leaks a model control placeholder split across deltas", async () => {
+        globalThis.fetch = async () =>
+            anthropicResponse(
+                streamedTextResponse(["Hello\n<end_", "turn>\n", "World"])
+            );
+
+        const { events, onEvent } = collectEvents();
+        const messages = await runAgentLoop(
+            [{ role: "user", content: "hi" }],
+            "test-key",
+            onEvent
+        );
+
+        const streamed = streamedText(events);
+        assert.equal(streamed, "Hello\nWorld");
+        assert.equal(streamed.includes("<end_"), false);
+        const assistant = messages.find((m) => m.role === "assistant");
+        assert.equal(assistant?.content, "Hello\nWorld");
+    });
+
+    it("sends empty tool arguments when the model returns non-object JSON", async () => {
+        const capturedBodies: string[] = [];
+        let anthropicCalls = 0;
+        globalThis.fetch = async (url: string | URL | Request, init?: RequestInit) => {
+            const urlStr = url.toString();
+            if (urlStr.includes("/anthropic/v1/messages")) {
+                capturedBodies.push(String(init?.body));
+                anthropicCalls++;
+                return anthropicCalls === 1
+                    ? anthropicResponse(toolUseResponse("call_1", "generate_image", "5"))
+                    : anthropicResponse(textResponse(["Done!"]));
+            }
+            return new Response(
+                JSON.stringify({ data: { image_urls: ["https://example.com/cat.png"] } }),
+                { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+        };
+
+        const { events, onEvent } = collectEvents();
+        await runAgentLoop([{ role: "user", content: "draw a cat" }], "test-key", onEvent);
+
+        const toolStart = events.find((e) => e.type === "tool_start");
+        assert.ok(toolStart);
+        assert.deepEqual(toolStart.args, {});
+        assert.equal(
+            capturedBodies.some((body) => body.includes("\"input\":5")),
             false
         );
     });

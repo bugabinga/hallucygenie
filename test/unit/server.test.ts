@@ -966,6 +966,79 @@ describe("SSE streaming from Anthropic endpoint", () => {
         }
     });
 
+    it("rejects a second concurrent chat for the same session", async () => {
+        let releaseFetch: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+            releaseFetch = resolve;
+        });
+        const encoder = new TextEncoder();
+        const sseChunks = [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        ];
+        const stream = new ReadableStream({
+            start(controller) {
+                for (const chunk of sseChunks) {
+                    controller.enqueue(encoder.encode(chunk));
+                }
+                controller.close();
+            }
+        });
+
+        globalThis.fetch = async () => {
+            await gate;
+            return new Response(stream, {
+                status: 200,
+                headers: { "Content-Type": "text/event-stream" }
+            });
+        };
+
+        const sessionId = "concurrent-session";
+        try {
+            const first = await handleChat(
+                makeRequest("POST", "/api/chat", {
+                    messages: [{ role: "user", content: "hi" }]
+                }),
+                "test-key",
+                sessionId
+            );
+            assert.equal(first.status, 200);
+
+            const second = await handleChat(
+                makeRequest("POST", "/api/chat", {
+                    messages: [{ role: "user", content: "hi again" }]
+                }),
+                "test-key",
+                sessionId
+            );
+            assert.equal(second.status, 409);
+            const error = await readJson(second) as { error?: string; };
+            assert.match(String(error.error), /already running/i);
+
+            releaseFetch();
+            const body = await readBody(first);
+            assert.ok(body.includes("Hello"));
+
+            // The session is free again once the first chat finished.
+            const third = await handleChat(
+                makeRequest("POST", "/api/chat", {
+                    messages: [{ role: "user", content: "third" }]
+                }),
+                "test-key",
+                sessionId
+            );
+            assert.equal(third.status, 200);
+            await readBody(third);
+        } finally {
+            releaseFetch();
+            globalThis.fetch = REAL_FETCH;
+        }
+    });
+
     it("streams partial content on finish_reason max_tokens", async () => {
         const sseChunks = [
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
