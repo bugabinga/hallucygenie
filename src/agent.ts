@@ -185,10 +185,13 @@ export async function executeToolSafely(
 
 /**
  * Parse tool call arguments safely.
+ * Tool input must be a JSON object; anything else is treated as empty arguments.
  */
 export function parseToolArguments(args: string): Record<string, unknown> {
     try {
-        return JSON.parse(args) as Record<string, unknown>;
+        const parsed: unknown = JSON.parse(args);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+        return parsed as Record<string, unknown>;
     } catch {
         return {};
     }
@@ -346,11 +349,21 @@ export function apiErrorMessageForUser(status: number): string {
     return `[Error: MiniMax returned ${status}. Try again in a bit.]`;
 }
 
+const MODEL_CONTROL_PLACEHOLDERS = ["end_turn", "response", "image", "audio", "music"];
+const MODEL_CONTROL_PLACEHOLDER_PATTERN = new RegExp(
+    `^<(?:${MODEL_CONTROL_PLACEHOLDERS.join("|")})>$`,
+    "i"
+);
+
 export function stripModelControlPlaceholders(text: string): string {
     return text
         .split("\n")
-        .filter((line) => !/^<(?:end_turn|response|image|audio|music)>$/i.test(line.trim()))
+        .filter((line) => !isModelControlPlaceholder(line))
         .join("\n");
+}
+
+function isModelControlPlaceholder(line: string): boolean {
+    return MODEL_CONTROL_PLACEHOLDER_PATTERN.test(line.trim());
 }
 
 function isInternalMediaToolBoilerplatePrefix(line: string): boolean {
@@ -366,6 +379,61 @@ function stripInternalMediaToolBoilerplate(text: string): string {
             return !isInternalMediaToolBoilerplatePrefix(trimmed);
         })
         .join("\n");
+}
+
+/**
+ * Prefix of an internal media boilerplate line: "Generated" [count] [media word]
+ * [" with" [tool name]] ["."] — e.g. "Generated 2 imag". Such a line is withheld
+ * until it is complete so the partial text never reaches the user.
+ */
+const MEDIA_BOILERPLATE_PARTIAL = new RegExp(
+    "^Generated(?: \\d+)?(?: (?:i(?:m(?:a(?:g(?:e(?:s)?)?)?)?)?|a(?:u(?:d(?:i(?:o)?)?)?)?|v(?:i(?:d(?:e(?:o)?)?)?)?)?)?"
+        + "(?: w(?:i(?:t(?:h)?)?)?(?: [A-Za-z0-9_]*)?)?\\.?$"
+);
+
+/** A model control placeholder that is still being streamed, e.g. "<end_". */
+function isModelControlPlaceholderPartial(text: string): boolean {
+    const match = text.match(/^<([A-Za-z_]*)$/);
+    if (!match) return false;
+    const fragment = (match[1] ?? "").toLowerCase();
+    return MODEL_CONTROL_PLACEHOLDERS.some((name) => name.startsWith(fragment));
+}
+
+/**
+ * The trailing incomplete line of raw model text when it may still turn into
+ * text that must not be shown (internal media boilerplate or a control placeholder).
+ */
+function trailingUndecidedLine(raw: string): string {
+    const tail = raw.slice(raw.lastIndexOf("\n") + 1);
+    const trimmed = tail.trim();
+    if (!trimmed) return "";
+    if (MEDIA_BOILERPLATE_PARTIAL.test(trimmed)) return tail;
+    if (isModelControlPlaceholderPartial(trimmed)) return tail;
+    return "";
+}
+
+/**
+ * Text the user may see for a raw model answer.
+ * Control placeholders and internal media boilerplate are removed from the whole
+ * accumulated answer, so a placeholder split across deltas never leaks.
+ */
+export function visibleReplyText(raw: string): string {
+    const undecided = trailingUndecidedLine(raw);
+    const settled = undecided ? raw.slice(0, raw.length - undecided.length) : raw;
+    return stripInternalMediaToolBoilerplate(stripModelControlPlaceholders(settled));
+}
+
+/**
+ * The part of visible text that was not emitted yet.
+ * When a line was stripped after partial emission the answer shrank, so the delta
+ * is computed from the common prefix instead of a length offset.
+ */
+export function visibleTextDelta(emitted: string, visible: string): string {
+    if (visible.startsWith(emitted)) return visible.slice(emitted.length);
+    let common = 0;
+    const limit = Math.min(emitted.length, visible.length);
+    while (common < limit && emitted[common] === visible[common]) common++;
+    return visible.slice(common);
 }
 
 export function compactToolResultForModel(toolName: string, result: ToolResult): string {
@@ -678,15 +746,13 @@ export async function runAgentLoop(
                         } else if (deltaType === "signature_delta") {
                             thinkingSignature += (delta.signature as string) || "";
                         } else if (deltaType === "text_delta") {
-                            const text = stripModelControlPlaceholders(
-                                (delta.text as string) || ""
-                            );
-                            if (text) {
-                                textContent += text;
-                                const visibleText = stripInternalMediaToolBoilerplate(textContent);
-                                const deltaText = visibleText.slice(emittedTextContent.length);
+                            const raw = (delta.text as string) || "";
+                            if (raw) {
+                                textContent += raw;
+                                const visibleText = visibleReplyText(textContent);
+                                const deltaText = visibleTextDelta(emittedTextContent, visibleText);
+                                emittedTextContent = visibleText;
                                 if (deltaText) {
-                                    emittedTextContent = visibleText;
                                     await onEvent({ type: "text", content: deltaText });
                                 }
                             }
@@ -725,20 +791,33 @@ export async function runAgentLoop(
             reader.releaseLock();
         }
 
+        // Flush text that was withheld while streaming (incomplete lines, partial placeholders).
+        const finalVisibleText = stripInternalMediaToolBoilerplate(
+            stripModelControlPlaceholders(textContent)
+        );
+        const finalDeltaText = visibleTextDelta(emittedTextContent, finalVisibleText);
+        emittedTextContent = finalVisibleText;
+        if (finalDeltaText) {
+            await onEvent({ type: "text", content: finalDeltaText });
+        }
+
         // Handle finish: if tool_use, execute tools and loop
         if (stopReason === "tool_use" && toolCalls.size > 0) {
             const calls = [...toolCalls.values()];
 
-            // Fix malformed JSON arguments
+            // Fix malformed JSON arguments: tool input must be a JSON object.
             for (const tc of calls) {
                 if (!tc.input) {
                     tc.input = "{}";
-                } else {
-                    try {
-                        JSON.parse(tc.input);
-                    } catch {
+                    continue;
+                }
+                try {
+                    const parsed: unknown = JSON.parse(tc.input);
+                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
                         tc.input = "{}";
                     }
+                } catch {
+                    tc.input = "{}";
                 }
             }
 
@@ -806,7 +885,7 @@ export async function runAgentLoop(
             continue;
         }
 
-        const visibleTextContent = stripInternalMediaToolBoilerplate(textContent);
+        const visibleTextContent = finalVisibleText;
 
         let finalCommitted = false;
         // stop_reason is "end_turn" or no more tool calls
@@ -823,7 +902,9 @@ export async function runAgentLoop(
             await onEvent({ type: "text", content: textContent });
         }
 
-        const finalTextContent = stripInternalMediaToolBoilerplate(textContent);
+        const finalTextContent = stripInternalMediaToolBoilerplate(
+            stripModelControlPlaceholders(textContent)
+        );
 
         // Check for steer messages at text turn boundary
         if (steerQueue) {

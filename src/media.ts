@@ -3,8 +3,10 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
+import { createLogger } from "./log.ts";
 import { analyzeImage, MINIMAX_BASE, MINIMAX_MODEL, type ToolResult } from "./tools.ts";
 
+const log = createLogger({ service: "media" });
 const runFile = promisify(execFile);
 const IMAGE_MAX = 20 * 1024 * 1024;
 // Raw MP4 limit: base64 expands this to 60 MiB before JSON overhead.
@@ -290,7 +292,7 @@ export async function inspectMediaFile(
 ): Promise<ToolResult> {
     let directory: string | undefined;
     let stage = "input";
-    let result: ToolResult;
+    let result: ToolResult = { type: "error", content: "Media inspection failed." };
     try {
         if (!isAbsolute(filePath) || !question.trim() || !apiKey.trim()) {
             throw new InspectionError(
@@ -408,12 +410,18 @@ export async function inspectMediaFile(
         if (directory) {
             try {
                 await rm(directory, { recursive: true, force: true });
-            } catch {
-                result = {
-                    type: "error",
-                    content: "Media scratch cleanup failed.",
-                    provider: { stage: "cleanup" }
-                };
+            } catch (error) {
+                log.warn("media scratch cleanup failed", {
+                    error: error instanceof Error ? error.name : "unknown"
+                });
+                // A successful inspection is worth more than a cleanup complaint.
+                if (result.type !== "text") {
+                    result = {
+                        type: "error",
+                        content: "Media scratch cleanup failed.",
+                        provider: { stage: "cleanup" }
+                    };
+                }
             }
         }
     }

@@ -74,7 +74,7 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { createLogger, nextReqId } from "./log.ts";
+import { createLogger, flushLogs, nextReqId } from "./log.ts";
 
 const log = createLogger({ service: "hallucygenie" });
 
@@ -111,6 +111,9 @@ import { inspectMediaFile } from "./media.ts";
 import { MINIMAX_BASE, MUSIC_DISABLED_MESSAGE, type ToolResult, VIDEO_MODEL } from "./tools.ts";
 
 const steerQueues = new Map<string, SteerQueue>();
+
+/** Sessions with a chat agent loop running right now. */
+const inFlightSessions = new Set<string>();
 
 function getOrCreateSteerQueue(sessionId: string): SteerQueue {
     let queue = steerQueues.get(sessionId);
@@ -368,6 +371,36 @@ export async function handleChat(
         return jsonResponse({ error: "Database not initialized" }, 500);
     }
 
+    // One agent loop per session. A second concurrent chat is rejected so two
+    // loops cannot stream duplicate replies or interleave history rows.
+    if (sessionId) {
+        if (inFlightSessions.has(sessionId)) {
+            return jsonResponse(
+                { error: "A chat is already running for this session." },
+                409
+            );
+        }
+        inFlightSessions.add(sessionId);
+    }
+
+    try {
+        return await runChatSession(validation, apiKey, sessionId, database);
+    } catch (error) {
+        releaseSession(sessionId);
+        throw error;
+    }
+}
+
+function releaseSession(sessionId: string | undefined): void {
+    if (sessionId) inFlightSessions.delete(sessionId);
+}
+
+async function runChatSession(
+    validation: { ok: true; body: ChatRequestBody; },
+    apiKey: string,
+    sessionId: string | undefined,
+    database: Database
+): Promise<Response> {
     // Build message history: load from DB, append new user message
     const systemPrompt = buildSystemPrompt(
         sessionId ? getPreferences(database) : undefined,
@@ -403,7 +436,16 @@ export async function handleChat(
                 );
             }
         }
-        return handleExplicitToolDirective(explicitTool, apiKey, database, sessionId);
+        try {
+            return await handleExplicitToolDirective(
+                explicitTool,
+                apiKey,
+                database,
+                sessionId
+            );
+        } finally {
+            releaseSession(sessionId);
+        }
     }
 
     // Save user message to DB
@@ -643,6 +685,7 @@ export async function handleChat(
                 );
             } catch { /* Client disconnected; committed records remain available. */ }
         } finally {
+            releaseSession(sessionId);
             if (steerQueue) drainSteer(steerQueue);
             try {
                 await writer.close();
@@ -2464,6 +2507,7 @@ export function startServer(port = PORT): Server {
 let shuttingDown = false;
 
 export async function shutdown(): Promise<void> {
+    flushLogs();
     await closeMcpConnections();
     if (shuttingDown) return;
     shuttingDown = true;
@@ -2486,6 +2530,7 @@ export function isShuttingDown(): boolean {
  */
 export function resetStateForTesting(): void {
     shuttingDown = false;
+    inFlightSessions.clear();
     void closeMcpConnections();
     if (db) {
         try {

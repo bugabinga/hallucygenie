@@ -674,7 +674,7 @@ describe("stored media inspection", () => {
         assertSafe(result);
     });
 
-    it("returns a sanitized error when final directory cleanup fails", async () => {
+    it("keeps a successful inspection when the final directory cleanup fails", async () => {
         const realRm = fs.rm;
         let leftover: string | undefined;
         const replacement = mock.method(
@@ -690,6 +690,36 @@ describe("stored media inspection", () => {
         );
         syncBuiltinESMExports();
         mockNetwork(async (_url, init) => asr(init));
+        try {
+            const result = await inspectMediaFile(wav, "audio/wav", "Inspect.", API_KEY);
+            // The transcription was paid for: a cleanup failure must not discard it.
+            assert.equal(result.type, "text");
+            assert.match(result.content, /orange robot/);
+            assertSafe(result);
+            assert.ok(leftover);
+        } finally {
+            replacement.mock.restore();
+            syncBuiltinESMExports();
+            if (leftover) await realRm(leftover, { recursive: true, force: true });
+        }
+    });
+
+    it("reports the cleanup failure when the inspection itself failed", async () => {
+        const realRm = fs.rm;
+        let leftover: string | undefined;
+        const replacement = mock.method(
+            fs,
+            "rm",
+            async (path: Parameters<typeof fs.rm>[0], options: Parameters<typeof fs.rm>[1]) => {
+                if (options?.recursive && String(path).includes("hallucygenie-media-")) {
+                    leftover = String(path);
+                    throw new Error(`${path} ${API_KEY}`);
+                }
+                return realRm(path, options);
+            }
+        );
+        syncBuiltinESMExports();
+        mockNetwork(() => json({ error: "provider down" }, 500));
         try {
             const result = await inspectMediaFile(wav, "audio/wav", "Inspect.", API_KEY);
             assert.equal(result.type, "error");

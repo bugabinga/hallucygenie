@@ -203,21 +203,21 @@ export function nextReqId(): string {
 
 // ── Flush on exit (don't lose logs) ────────────────────────────────
 
+/**
+ * Write buffered log lines to the dev log file.
+ * Called on process exit and from the server shutdown path.
+ */
+export function flushLogs(): void {
+    if (flushTimer) {
+        clearInterval(flushTimer);
+        flushTimer = null;
+    }
+    ringFlush(DEV_LOG_PATH);
+}
+
+// Signal handling belongs to the server (see setupSignalHandlers in server.ts).
+// Registering a handler here would exit the process before the graceful
+// shutdown path closes the database and the MCP child processes.
 if (typeof process !== "undefined") {
-    const doFlush = () => {
-        if (flushTimer) {
-            clearInterval(flushTimer);
-            flushTimer = null;
-        }
-        ringFlush(DEV_LOG_PATH);
-    };
-    process.on("exit", doFlush);
-    process.on("SIGINT", () => {
-        doFlush();
-        process.exit(0);
-    });
-    process.on("SIGTERM", () => {
-        doFlush();
-        process.exit(0);
-    });
+    process.on("exit", flushLogs);
 }
